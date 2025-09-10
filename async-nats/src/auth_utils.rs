@@ -18,10 +18,20 @@ use std::{io, path::Path};
 
 /// Loads user credentials file with jwt and key. Return file contents.
 /// Uses tokio non-blocking io
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn load_creds(path: &Path) -> io::Result<String> {
     tokio::fs::read_to_string(path).await.map_err(|err| {
         io::Error::other(format!("loading creds file '{}': {}", path.display(), err))
     })
+}
+
+/// WASM version - file system access is not available in browsers
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn load_creds(_path: &Path) -> io::Result<String> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "File system access is not available in WASM/browser environments",
+    ))
 }
 
 /// Parses the string, expected to be formatted as credentials file

@@ -227,6 +227,10 @@ use tokio::io;
 use tokio::sync::mpsc;
 use tokio::task;
 
+// WASM-specific imports for spawning tasks
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_futures::spawn_local;
+
 pub type Error = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -237,6 +241,7 @@ const MULTIPLEXER_SID: u64 = 0;
 /// A re-export of the `rustls` crate used in this crate,
 /// for use in cases where manual client configurations
 /// must be provided using `Options::tls_client_config`.
+#[cfg(not(target_arch = "wasm32"))]
 pub use tokio_rustls::rustls;
 
 use connection::{Connection, State};
@@ -256,6 +261,10 @@ pub use client::{
     Client, PublishError, Request, RequestError, RequestErrorKind, Statistics, SubscribeError,
 };
 pub use options::{AuthError, ConnectOptions};
+
+// Export WebSocketAdapter for WASM targets when websockets feature is enabled
+#[cfg(all(feature = "websockets", target_arch = "wasm32"))]
+pub use connection::WebSocketAdapter;
 
 mod crypto;
 pub mod error;
@@ -1010,10 +1019,15 @@ pub async fn connect_with_options<A: ToServerAddrs>(
         addrs,
         ConnectorOptions {
             tls_required: options.tls_required,
+            #[cfg(not(target_arch = "wasm32"))]
             certificates: options.certificates,
+            #[cfg(not(target_arch = "wasm32"))]
             client_key: options.client_key,
+            #[cfg(not(target_arch = "wasm32"))]
             client_cert: options.client_cert,
+            #[cfg(not(target_arch = "wasm32"))]
             tls_client_config: options.tls_client_config,
+            #[cfg(not(target_arch = "wasm32"))]
             tls_first: options.tls_first,
             auth: options.auth,
             no_echo: options.no_echo,
@@ -1056,6 +1070,8 @@ pub async fn connect_with_options<A: ToServerAddrs>(
         statistics,
     );
 
+    // Spawn event handling task - use WASM-compatible spawning
+    #[cfg(not(target_arch = "wasm32"))]
     task::spawn(async move {
         while let Some(event) = events_rx.recv().await {
             tracing::info!("event: {}", event);
@@ -1065,7 +1081,38 @@ pub async fn connect_with_options<A: ToServerAddrs>(
         }
     });
 
+    #[cfg(target_arch = "wasm32")]
+    spawn_local(async move {
+        while let Some(event) = events_rx.recv().await {
+            tracing::info!("event: {}", event);
+            if let Some(event_callback) = &options.event_callback {
+                event_callback.call(event).await;
+            }
+        }
+    });
+
+    // Spawn connection handler task - use WASM-compatible spawning
+    #[cfg(not(target_arch = "wasm32"))]
     task::spawn(async move {
+        if connection.is_none() && options.retry_on_initial_connect {
+            let (info, connection_ok) = match connector.connect().await {
+                Ok((info, connection)) => (info, connection),
+                Err(err) => {
+                    error!("connection closed: {}", err);
+                    return;
+                }
+            };
+            info_sender.send(info).ok();
+            connection = Some(connection_ok);
+        }
+        let connection = connection.unwrap();
+        let mut connection_handler =
+            ConnectionHandler::new(connection, connector, info_sender, ping_period);
+        connection_handler.process(&mut receiver).await
+    });
+
+    #[cfg(target_arch = "wasm32")]
+    spawn_local(async move {
         if connection.is_none() && options.retry_on_initial_connect {
             let (info, connection_ok) = match connector.connect().await {
                 Ok((info, connection)) => (info, connection),
@@ -1377,7 +1424,21 @@ impl From<tokio::sync::mpsc::error::SendError<Command>> for UnsubscribeError {
 impl Drop for Subscriber {
     fn drop(&mut self) {
         self.receiver.close();
+
+        #[cfg(not(target_arch = "wasm32"))]
         tokio::spawn({
+            let sender = self.sender.clone();
+            let sid = self.sid;
+            async move {
+                sender
+                    .send(Command::Unsubscribe { sid, max: None })
+                    .await
+                    .ok();
+            }
+        });
+
+        #[cfg(target_arch = "wasm32")]
+        spawn_local({
             let sender = self.sender.clone();
             let sid = self.sid;
             async move {
@@ -1643,8 +1704,17 @@ impl ServerAddr {
     }
 
     /// Return the sockets from resolving the server address.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn socket_addrs(&self) -> io::Result<impl Iterator<Item = SocketAddr> + '_> {
         tokio::net::lookup_host((self.host(), self.port())).await
+    }
+
+    /// For WASM targets, we can't do DNS resolution - browsers handle this
+    #[cfg(target_arch = "wasm32")]
+    pub async fn socket_addrs(&self) -> io::Result<impl Iterator<Item = SocketAddr> + '_> {
+        // Return an empty iterator since WASM WebSockets don't use SocketAddr
+        // The browser handles DNS resolution internally
+        Ok(std::iter::empty())
     }
 }
 

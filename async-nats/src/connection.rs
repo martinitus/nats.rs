@@ -23,12 +23,14 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-#[cfg(feature = "websockets")]
+#[cfg(all(feature = "websockets", target_arch = "wasm32"))]
 use {
-    futures_util::{SinkExt, StreamExt},
-    pin_project::pin_project,
     tokio::io::ReadBuf,
-    tokio_websockets::WebSocketStream,
+    std::sync::{Mutex},
+    wasm_bindgen::prelude::*,
+    wasm_bindgen::JsCast,
+    wasm_bindgen::closure::Closure,
+    web_sys::{WebSocket, MessageEvent},
 };
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -760,103 +762,303 @@ impl Connection {
     }
 }
 
-#[cfg(feature = "websockets")]
-#[pin_project]
-pub(crate) struct WebSocketAdapter<T> {
-    #[pin]
-    pub(crate) inner: WebSocketStream<T>,
-    pub(crate) read_buf: BytesMut,
+#[cfg(all(feature = "websockets", target_arch = "wasm32"))]
+pub struct WebSocketAdapter {
+    // Store WebSocket as a raw pointer to avoid Send/Sync issues
+    // This is safe in WASM single-threaded environment
+    ws_ptr: *const WebSocket,
+    read_buf: Arc<Mutex<BytesMut>>,
+    write_buf: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    state: Arc<Mutex<WebSocketState>>,
+    message_waker: Arc<Mutex<Option<std::task::Waker>>>,
+    close_waker: Arc<Mutex<Option<std::task::Waker>>>,
+    _ws_holder: WebSocket, // Keep ownership
 }
 
-#[cfg(feature = "websockets")]
-impl<T> WebSocketAdapter<T> {
-    pub(crate) fn new(inner: WebSocketStream<T>) -> Self {
-        Self {
-            inner,
-            read_buf: BytesMut::new(),
-        }
+// WASM is single-threaded, so this is safe
+#[cfg(all(feature = "websockets", target_arch = "wasm32"))]
+unsafe impl Send for WebSocketAdapter {}
+
+#[cfg(all(feature = "websockets", target_arch = "wasm32"))]
+unsafe impl Sync for WebSocketAdapter {}
+
+#[cfg(all(feature = "websockets", target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq)]
+enum WebSocketState {
+    Connecting,
+    Open,
+    Closed,
+    Error(String),
+}
+
+#[cfg(all(feature = "websockets", target_arch = "wasm32"))]
+impl WebSocketAdapter {
+    pub fn new(ws: WebSocket) -> Result<Self, JsValue> {
+        let ws_ptr = &ws as *const WebSocket;
+        let adapter = Self {
+            ws_ptr,
+            read_buf: Arc::new(Mutex::new(BytesMut::new())),
+            write_buf: Arc::new(Mutex::new(VecDeque::new())),
+            state: Arc::new(Mutex::new(WebSocketState::Connecting)),
+            message_waker: Arc::new(Mutex::new(None)),
+            close_waker: Arc::new(Mutex::new(None)),
+            _ws_holder: ws,
+        };
+
+        // Set up event handlers
+        let read_buf = adapter.read_buf.clone();
+        let message_waker = adapter.message_waker.clone();
+        let state = adapter.state.clone();
+
+        // Handle incoming messages
+        let onmessage_callback = {
+            let state = state.clone();
+            let read_buf = read_buf.clone();
+            let message_waker = message_waker.clone();
+
+            Closure::wrap(Box::new(move |e: MessageEvent| {
+                if let Ok(array_buffer) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
+                    let uint8_array = js_sys::Uint8Array::new(&array_buffer);
+                    let bytes = uint8_array.to_vec();
+                    read_buf.lock().unwrap().extend_from_slice(&bytes);
+
+                    if let Some(waker) = message_waker.lock().unwrap().take() {
+                        waker.wake();
+                    }
+                } else if let Ok(text) = e.data().dyn_into::<js_sys::JsString>() {
+                    let text_str = text.as_string().unwrap_or_default();
+                    read_buf.lock().unwrap().extend_from_slice(text_str.as_bytes());
+
+                    if let Some(waker) = message_waker.lock().unwrap().take() {
+                        waker.wake();
+                    }
+                }
+            }) as Box<dyn FnMut(_)>)
+        };
+
+        adapter._ws_holder.set_onmessage(Some(onmessage_callback.as_ref().unchecked_ref()));
+        onmessage_callback.forget();
+
+        // Handle WebSocket open
+        let onopen_callback = {
+            let state = state.clone();
+            Closure::wrap(Box::new(move |_event: web_sys::Event| {
+                *state.lock().unwrap() = WebSocketState::Open;
+            }) as Box<dyn FnMut(web_sys::Event)>)
+        };
+
+        adapter._ws_holder.set_onopen(Some(onopen_callback.as_ref().unchecked_ref()));
+        onopen_callback.forget();
+
+        // Handle WebSocket close
+        let onclose_callback = {
+            let state = state.clone();
+            let close_waker = adapter.close_waker.clone();
+            Closure::wrap(Box::new(move |_event: web_sys::CloseEvent| {
+                *state.lock().unwrap() = WebSocketState::Closed;
+                if let Some(waker) = close_waker.lock().unwrap().take() {
+                    waker.wake();
+                }
+            }) as Box<dyn FnMut(web_sys::CloseEvent)>)
+        };
+
+        adapter._ws_holder.set_onclose(Some(onclose_callback.as_ref().unchecked_ref()));
+        onclose_callback.forget();
+
+        // Handle WebSocket errors
+        let onerror_callback = {
+            let state = state.clone();
+            Closure::wrap(Box::new(move |_event: web_sys::ErrorEvent| {
+                *state.lock().unwrap() = WebSocketState::Error("WebSocket error".to_string());
+            }) as Box<dyn FnMut(web_sys::ErrorEvent)>)
+        };
+
+        adapter._ws_holder.set_onerror(Some(onerror_callback.as_ref().unchecked_ref()));
+        onerror_callback.forget();
+
+        Ok(adapter)
+    }
+
+    fn ws(&self) -> &WebSocket {
+        &self._ws_holder
     }
 }
 
-#[cfg(feature = "websockets")]
-impl<T> AsyncRead for WebSocketAdapter<T>
-where
-    T: AsyncRead + AsyncWrite + Unpin,
-{
+#[cfg(all(feature = "websockets", target_arch = "wasm32"))]
+impl AsyncRead for WebSocketAdapter {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let mut this = self.project();
-
-        loop {
-            // If we have data in the read buffer, let's move it to the output buffer.
-            if !this.read_buf.is_empty() {
-                let len = std::cmp::min(buf.remaining(), this.read_buf.len());
-                buf.put_slice(&this.read_buf.split_to(len));
-                return Poll::Ready(Ok(()));
+        let state = self.state.lock().unwrap();
+        match *state {
+            WebSocketState::Error(ref err) => {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    err.clone(),
+                )));
             }
+            WebSocketState::Closed => {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "WebSocket closed",
+                )));
+            }
+            WebSocketState::Connecting => {
+                *self.message_waker.lock().unwrap() = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            WebSocketState::Open => {
+                // Check if we have data in the read buffer
+                let mut read_buf = self.read_buf.lock().unwrap();
+                if !read_buf.is_empty() {
+                    let len = std::cmp::min(buf.remaining(), read_buf.len());
+                    buf.put_slice(&read_buf.split_to(len));
+                    return Poll::Ready(Ok(()));
+                }
 
-            match this.inner.poll_next_unpin(cx) {
-                Poll::Ready(Some(Ok(message))) => {
-                    this.read_buf.extend_from_slice(message.as_payload());
-                }
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(std::io::Error::other(e)));
-                }
-                Poll::Ready(None) => {
-                    return Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "WebSocket closed",
-                    )));
-                }
-                Poll::Pending => {
-                    return Poll::Pending;
-                }
+                // No data available, register waker for future messages
+                *self.message_waker.lock().unwrap() = Some(cx.waker().clone());
+                Poll::Pending
             }
         }
     }
 }
 
-#[cfg(feature = "websockets")]
-impl<T> AsyncWrite for WebSocketAdapter<T>
-where
-    T: AsyncRead + AsyncWrite + Unpin,
-{
+#[cfg(all(feature = "websockets", target_arch = "wasm32"))]
+impl AsyncWrite for WebSocketAdapter {
     fn poll_write(
         self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
+        _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let mut this = self.project();
-
-        let data = buf.to_vec();
-        match this.inner.poll_ready_unpin(cx) {
-            Poll::Ready(Ok(())) => match this
-                .inner
-                .start_send_unpin(tokio_websockets::Message::binary(data))
-            {
-                Ok(()) => Poll::Ready(Ok(buf.len())),
-                Err(e) => Poll::Ready(Err(std::io::Error::other(e))),
-            },
-            Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
-            Poll::Pending => Poll::Pending,
+        let state = self.state.lock().unwrap();
+        match *state {
+            WebSocketState::Error(ref err) => {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    err.clone(),
+                )));
+            }
+            WebSocketState::Closed => {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "WebSocket closed",
+                )));
+            }
+            WebSocketState::Connecting => {
+                // Queue the data to be sent once connected
+                self.write_buf.lock().unwrap().push_back(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+            WebSocketState::Open => {
+                // Try to send immediately
+                match self.ws().send_with_u8_array(buf) {
+                    Ok(()) => Poll::Ready(Ok(buf.len())),
+                    Err(_) => Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "Failed to send WebSocket message",
+                    ))),
+                }
+            }
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.project()
-            .inner
-            .poll_flush_unpin(cx)
-            .map_err(std::io::Error::other)
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let state = self.state.lock().unwrap();
+        match *state {
+            WebSocketState::Open => {
+                // Send any queued writes
+                let mut write_buf = self.write_buf.lock().unwrap();
+                while let Some(data) = write_buf.pop_front() {
+                    if let Err(_) = self.ws().send_with_u8_array(&data) {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "Failed to send queued WebSocket message",
+                        )));
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+            WebSocketState::Connecting => Poll::Ready(Ok(())), // Queued data will be sent when connected
+            WebSocketState::Closed => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "WebSocket closed",
+            ))),
+            WebSocketState::Error(ref err) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                err.clone(),
+            ))),
+        }
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.project()
-            .inner
-            .poll_close_unpin(cx)
-            .map_err(std::io::Error::other)
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.ws().close() {
+            Ok(()) => {
+                *self.state.lock().unwrap() = WebSocketState::Closed;
+                Poll::Ready(Ok(()))
+            }
+            Err(_) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "Failed to close WebSocket",
+            ))),
+        }
+    }
+}
+
+// Stub implementation for non-WASM targets
+#[cfg(all(feature = "websockets", not(target_arch = "wasm32")))]
+pub(crate) struct WebSocketAdapter {
+    _phantom: std::marker::PhantomData<()>,
+}
+
+#[cfg(all(feature = "websockets", not(target_arch = "wasm32")))]
+impl WebSocketAdapter {
+    pub(crate) fn new(_ws: ()) -> Result<Self, String> {
+        Err("WebSocket connections are only supported on WASM targets".to_string())
+    }
+}
+
+#[cfg(all(feature = "websockets", not(target_arch = "wasm32")))]
+impl Unpin for WebSocketAdapter {}
+
+#[cfg(all(feature = "websockets", not(target_arch = "wasm32")))]
+impl AsyncRead for WebSocketAdapter {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "WebSocket connections are only supported on WASM targets",
+        )))
+    }
+}
+
+#[cfg(all(feature = "websockets", not(target_arch = "wasm32")))]
+impl AsyncWrite for WebSocketAdapter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "WebSocket connections are only supported on WASM targets",
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "WebSocket connections are only supported on WASM targets",
+        )))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -1384,3 +1586,10 @@ mod write_op {
         );
     }
 }
+
+#[cfg(all(feature = "websockets", target_arch = "wasm32"))]
+impl Unpin for WebSocketAdapter {}
+
+#[cfg(all(feature = "websockets", not(target_arch = "wasm32")))]
+impl Unpin for WebSocketAdapter {}
+

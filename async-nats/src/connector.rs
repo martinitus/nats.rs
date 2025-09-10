@@ -46,16 +46,23 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio::net::TcpStream;
 use tokio::time::sleep;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio_rustls::rustls;
 
 pub(crate) struct ConnectorOptions {
     pub(crate) tls_required: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) certificates: Vec<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) client_cert: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) client_key: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) tls_client_config: Option<rustls::ClientConfig>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) tls_first: bool,
     pub(crate) auth: Auth,
     pub(crate) no_echo: bool,
@@ -365,48 +372,32 @@ impl Connector {
             tls_required = %tls_required,
             "establishing connection"
         );
-        let mut connection = match server_addr.scheme() {
+        let mut connection:Connection = match server_addr.scheme() {
             #[cfg(feature = "websockets")]
             "ws" => {
-                let ws = tokio::time::timeout(
-                    self.options.connection_timeout,
-                    tokio_websockets::client::Builder::new()
-                        .uri(server_addr.as_url_str())
-                        .map_err(|err| {
-                            ConnectError::with_source(crate::ConnectErrorKind::ServerParse, err)
-                        })?
-                        .connect(),
-                )
-                .await
-                .map_err(|_| ConnectError::new(crate::ConnectErrorKind::TimedOut))?
-                .map_err(|err| ConnectError::with_source(crate::ConnectErrorKind::Io, err))?;
+                let ws = web_sys::WebSocket::new(server_addr.as_url_str())
+                    .map_err(|_| ConnectError::new(crate::ConnectErrorKind::ServerParse))?;
 
-                let con = WebSocketAdapter::new(ws.0);
+                ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
+
+                let con = WebSocketAdapter::new(ws)
+                    .map_err(|_| ConnectError::new(crate::ConnectErrorKind::Io))?;
+
                 Connection::new(Box::new(con), 0, self.connect_stats.clone())
             }
             #[cfg(feature = "websockets")]
             "wss" => {
-                let tls_config =
-                    Arc::new(tls::config_tls(&self.options).await.map_err(|err| {
-                        ConnectError::with_source(crate::ConnectErrorKind::Tls, err)
-                    })?);
-                let tls_connector = tokio_rustls::TlsConnector::from(tls_config);
-                let ws = tokio::time::timeout(
-                    self.options.connection_timeout,
-                    tokio_websockets::client::Builder::new()
-                        .connector(&tokio_websockets::Connector::Rustls(tls_connector))
-                        .uri(server_addr.as_url_str())
-                        .map_err(|err| {
-                            ConnectError::with_source(crate::ConnectErrorKind::ServerParse, err)
-                        })?
-                        .connect(),
-                )
-                .await
-                .map_err(|_| ConnectError::new(crate::ConnectErrorKind::TimedOut))?
-                .map_err(|err| ConnectError::with_source(crate::ConnectErrorKind::Io, err))?;
-                let con = WebSocketAdapter::new(ws.0);
+                let ws = web_sys::WebSocket::new(server_addr.as_url_str())
+                    .map_err(|_| ConnectError::new(crate::ConnectErrorKind::ServerParse))?;
+
+                ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
+
+                let con = WebSocketAdapter::new(ws)
+                    .map_err(|_| ConnectError::new(crate::ConnectErrorKind::Io))?;
+
                 Connection::new(Box::new(con), 0, self.connect_stats.clone())
             }
+            #[cfg(not(target_arch = "wasm32"))]
             _ => {
                 let tcp_stream = tokio::time::timeout(
                     self.options.connection_timeout,
@@ -422,8 +413,13 @@ impl Connector {
                     self.connect_stats.clone(),
                 )
             }
+            #[cfg(target_arch = "wasm32")]
+            _ => {
+                return Err(ConnectError::new(crate::ConnectErrorKind::Io));
+            }
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
         let tls_connection = |connection: Connection| async {
             tracing::debug!("upgrading connection to TLS");
             let tls_config = Arc::new(
@@ -450,6 +446,7 @@ impl Connector {
         // If `tls_first` was set, establish TLS connection before getting INFO.
         // There is no point in  checking if tls is required, because
         // the connection has to be be upgraded to TLS anyway as it's different flow.
+        #[cfg(not(target_arch = "wasm32"))]
         if self.options.tls_first && !server_addr.is_websocket() {
             connection = tls_connection(connection).await?;
         }
@@ -481,6 +478,7 @@ impl Connector {
         };
 
         // If `tls_first` was not set, establish TLS connection if it is required.
+        #[cfg(not(target_arch = "wasm32"))]
         if !self.options.tls_first
             && !server_addr.is_websocket()
             && (self.options.tls_required || info.tls_required || tls_required)
