@@ -26,7 +26,10 @@ use std::{
     time::Duration,
 };
 use tokio::io;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio_rustls::rustls;
+#[cfg(target_arch = "wasm32")]
+use crate::tls::rustls;
 
 /// Connect options. Used to connect with NATS when custom config is needed.
 /// # Examples
